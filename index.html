@@ -177,6 +177,11 @@
   .ttperiodhdr.now{background:#1E9E5A;color:#fff;}
   .ttperiodhdr.now .ptime{color:#fff;}
   .ttdaylabel.today{color:#14774A;font-weight:800;}
+  .ttblock{position:relative;}
+  .ttflag{position:absolute;top:1px;right:1px;min-width:12px;height:12px;border-radius:50%;background:#D3261B;color:#fff;font-size:9px;line-height:12px;text-align:center;font-weight:800;box-shadow:0 0 0 1.5px #fff;z-index:3;pointer-events:none;}
+  .ttflag.stale{background:#fff;color:#D3261B;box-shadow:0 0 0 1.5px #D3261B;}
+  .tt-toast{position:fixed;left:50%;bottom:24px;transform:translate(-50%,20px);background:#1B3A6B;color:#fff;padding:12px 18px;border-radius:10px;font-size:14px;max-width:min(520px,92vw);opacity:0;pointer-events:none;transition:.25s;z-index:10001;box-shadow:0 10px 30px rgba(0,0,0,.3);}
+  .tt-toast.show{opacity:1;transform:translate(-50%,0);}.tt-toast.bad{background:#B3261E;}
   .ttblock.running{outline:3px solid #1E9E5A;outline-offset:-1px;z-index:2;position:relative;}
   .ttnow{position:absolute;top:0;bottom:0;width:calc(100%/8);background:rgba(30,158,90,.15);border:1.5px solid #1E9E5A;border-radius:3px;pointer-events:none;z-index:2;box-sizing:border-box;}
   .sched-tabs{display:flex;gap:6px;margin:0 0 14px;border-bottom:2px solid var(--line);}
@@ -1484,8 +1489,9 @@ const DAYS = ["Sun","Mon","Tue","Wed","Thu"];
 const PERIODS = [1,2,3,4,5,6,7,8];
 // Daily schedule (online timetable). Editable on the Settings page and stored in the shared sheet.
 const DEFAULT_SCHEDULE = {
-  p:{1:["07:00","07:40"],2:["07:45","08:25"],3:["08:30","09:10"],4:["09:20","10:00"],5:["10:05","10:45"],6:["10:50","11:30"],7:["11:35","12:15"],8:["12:30","13:10"]},
-  brk:["09:10","09:20"], salah:["12:15","12:30"]
+  ver:2,   // winter timings effective 30 Nov 2026
+  p:{1:["07:00","07:40"],2:["07:40","08:20"],3:["08:20","09:00"],4:["09:30","10:10"],5:["10:10","10:50"],6:["10:50","11:30"],7:["12:00","12:40"],8:["12:40","13:20"]},
+  brk:["09:00","09:30"], salah:["11:30","12:00"]
 };
 let schedule = DEFAULT_SCHEDULE;
 const PERIOD_TIMES = {};
@@ -2401,7 +2407,7 @@ function getVal(key, fallback){
   if(raw==null || raw==="") return fallback;
   try{ return JSON.parse(raw); }catch(e){ return fallback; }
 }
-const DATA_KEYS = ["ccp_timetable_v3","ccp_absences","ccp_practices","ccp_minutes","ccp_backlog","ccp_custom_sprints","ccp_staff","ccp_schedule","ccp_videos","ccp_worksheets","ccp_meetings","ccp_pd","ccp_pd_social","ccp_home"];
+const DATA_KEYS = ["ccp_timetable_v3","ccp_absences","ccp_practices","ccp_minutes","ccp_backlog","ccp_custom_sprints","ccp_staff","ccp_schedule","ccp_videos","ccp_worksheets","ccp_meetings","ccp_pd","ccp_pd_social","ccp_home","ccp_flags"];
 function applyStore(){
   timetable     = getVal("ccp_timetable_v3", DEFAULT_TIMETABLE);
   absences      = getVal("ccp_absences", DEFAULT_ABSENCES);
@@ -2411,6 +2417,8 @@ function applyStore(){
   customSprints = getVal("ccp_custom_sprints", []);
   staff         = getVal("ccp_staff", []);
   schedule      = getVal("ccp_schedule", DEFAULT_SCHEDULE);
+  if(!schedule || schedule.ver!==DEFAULT_SCHEDULE.ver){ schedule = JSON.parse(JSON.stringify(DEFAULT_SCHEDULE)); setTimeout(()=>{ try{ saveJSON("ccp_schedule", schedule); }catch(e){} }, 800); }
+  ttFlags       = getVal("ccp_flags", {}); if(!ttFlags || typeof ttFlags!=="object" || Array.isArray(ttFlags)) ttFlags = {};
   videos        = getVal("ccp_videos", DEFAULT_VIDEOS);
   worksheets    = getVal("ccp_worksheets", DEFAULT_WORKSHEETS);
   meetings      = getVal("ccp_meetings", []);
@@ -2517,6 +2525,7 @@ async function syncFromSheet(){
     failedKeys.clear();
     writeCache();
     applyStore();
+    ttLive = true; setTimeout(ttSyncFlags, 300);
     return true;
   }catch(e){
     console.error("bulk load failed", e);
@@ -2707,6 +2716,73 @@ const GIRLS_COLORS = TEACHER_COLORS;
 // teacher very often has an independent class in the second half-period
 // (verified: that happens on ~30 of the ~80 double periods in this data,
 // which is exactly why a merged table cell / colspan can't work here).
+let ttFlags = {};
+const TT_UNTIL = "2027-06-30";   // weekly lesson blocks stop on this date
+function ttSegs(t){   // contiguous runs of periods -> [{from,to}] times
+  const out = []; let cur = null;
+  for(let p=Number(t.p1); p<=Number(t.p2); p++){
+    const a = (schedule.p||{})[p] || DEFAULT_SCHEDULE.p[p]; if(!a) continue;
+    if(cur && cur.to===a[0]) cur.to = a[1]; else { cur = {from:a[0], to:a[1]}; out.push(cur); }
+  }
+  return out;
+}
+const ttSig = t=> [t.teacher,t.day,t.p1,t.p2,clsLabel(t),ttSegs(t).map(x=>x.from+"-"+x.to).join(",")].join("|");
+const ttFlagState = t=>{ const f = ttFlags[t.id]; return !f ? "" : (f.sig===ttSig(t) ? "ok" : "stale"); };
+function ttRiyadhToday(){ const p = new Intl.DateTimeFormat("en-CA",{timeZone:"Asia/Riyadh",year:"numeric",month:"2-digit",day:"2-digit"}).format(new Date()); return p; }
+function ttNextDate(day){   // next date (on or after today, Riyadh) falling on that weekday
+  const idx = DAYS.indexOf(day), want = idx; // Sun=0..Thu=4 (JS getUTCDay matches)
+  const d = new Date(ttRiyadhToday()+"T12:00:00Z");
+  while(d.getUTCDay()!==want) d.setUTCDate(d.getUTCDate()+1);
+  return d.toISOString().slice(0,10);
+}
+function ttToast(msg, bad){
+  let el = document.getElementById("ttToast");
+  if(!el){ el = document.createElement("div"); el.id = "ttToast"; el.className = "tt-toast"; document.body.appendChild(el); }
+  el.textContent = msg; el.className = "tt-toast show"+(bad?" bad":""); clearTimeout(ttToast._t); ttToast._t = setTimeout(()=>el.classList.remove("show"), 6500);
+}
+let ttLive = false, ttSyncBusy = false;   // ttLive: the real timetable has been loaded from the Sheet (never auto-delete off defaults/cache)
+async function ttSyncFlags(){
+  if(!ttLive || ttSyncBusy || failedKeys.has("ccp_timetable_v3") || failedKeys.has("ccp_schedule") || !timetable.length) return;
+  const stale = Object.keys(ttFlags).filter(id=>{ const t = timetable.find(x=>String(x.id)===String(id)); return !t || ttFlags[id].sig!==ttSig(t); });
+  if(!stale.length) return;
+  ttSyncBusy = true; let removed = 0, failed = 0;
+  try{
+    for(const id of stale){
+      const f = ttFlags[id];
+      try{ for(const e of (f.ev||[])) await mtCalPost({op:"deleteSeries", eventId:e}); delete ttFlags[id]; removed++; }
+      catch(e){ failed++; }
+    }
+    if(removed){ renderTimetableGrids(); await saveJSON("ccp_flags", ttFlags); }
+    if(removed) ttToast("Timetable changed: "+removed+" old weekly calendar block"+(removed===1?"":"s")+" deleted. Double-click the class to flag it again.");
+    else if(failed) ttToast("Timetable changed but old calendar blocks could not be deleted. Redeploy the updated Code.gs.", true);
+  } finally { ttSyncBusy = false; }
+}
+const ttFlagBusy = new Set();
+async function ttToggleFlag(id){
+  const t = timetable.find(x=>String(x.id)===String(id)); if(!t || ttFlagBusy.has(id)) return;
+  const st = ttFlagState(t), label = clsLabel(t) || "Class";
+  ttFlagBusy.add(id);
+  try{
+    if(st==="ok"){
+      const f = ttFlags[id]; delete ttFlags[id]; renderTimetableGrids();
+      saveJSON("ccp_flags", ttFlags);
+      (f.ev||[]).forEach(e=>mtCalPost({op:"deleteSeries", eventId:e}).catch(()=>{}));
+      ttToast("Flag removed for "+label+" and its weekly calendar blocks were deleted.");
+      return;
+    }
+    const ids = [];
+    for(const seg of ttSegs(t)){
+      const date = ttNextDate(t.day);
+      const d = await mtCalPost({op:"series", title:label+" (P"+t.p1+(Number(t.p2)>Number(t.p1)?"–P"+t.p2:"")+")", start:date+"T"+seg.from+":00+03:00", end:date+"T"+seg.to+":00+03:00", weekday:DAYS.indexOf(t.day), until:TT_UNTIL,
+        description:"Weekly lesson block: "+label+" · "+t.teacher+" · "+t.day+" "+hhmm(seg.from)+"–"+hhmm(seg.to)+".\nAdded from the CCP Department Hub timetable."});
+      ids.push(d.eventId);
+    }
+    ttFlags[id] = {sig:ttSig(t), ev:ids, at:Date.now()}; renderTimetableGrids();
+    const ok = await saveJSON("ccp_flags", ttFlags);
+    ttToast(label+" flagged. Weekly "+t.day+" blocks added to your Google Calendar until "+TT_UNTIL+"."+(ok?"":" (Could not save the flag for everyone.)"), !ok);
+  }catch(e){ ttToast("Could not update the calendar ("+(e.message||"error")+"). Redeploy the updated Code.gs.", true); }
+  finally{ ttFlagBusy.delete(id); }
+}
 const ttFocus = new Set();   // teachers currently in focus on the weekly overview (empty = show everyone)
 function buildTimetableGrid(groupTeachers, colorMap){
   let html = `<div class="ttprog"><div class="ttcorner"></div>${PERIODS.map(p=>`<div class="ttpc" data-p="${p}"><i></i></div>`).join("")}</div>` + `<div class="ttheader"><div class="ttcorner"></div>` +
@@ -2718,7 +2794,7 @@ function buildTimetableGrid(groupTeachers, colorMap){
       const entries = timetable.filter(t=> t.teacher===teacher && t.day===d);
       const blocks = entries.map(t=>{
         const p1=Number(t.p1), p2=Number(t.p2);
-        return `<div class="ttblock ${ttFocus.size && !ttFocus.has(teacher)?'ttfade':''}" data-tid="${esc(t.id)}" style="grid-column:${p1} / span ${p2-p1+1};background:${colorMap[teacher]};" title="${teacher} — ${t.cls||clsLabel(t)} (double-click to rename)">${esc(clsLabel(t))}</div>`;
+        return `<div class="ttblock ${ttFocus.size && !ttFocus.has(teacher)?'ttfade':''}" data-tid="${esc(t.id)}" style="grid-column:${p1} / span ${p2-p1+1};background:${colorMap[teacher]};" title="${teacher} — ${t.cls||clsLabel(t)} (double-click to flag it and block your calendar weekly; Shift + double-click to rename)">${esc(clsLabel(t))}${(()=>{ const fs = ttFlagState(t); return fs ? `<span class="ttflag ${fs}" title="${fs==="ok"?"Flagged: blocked weekly on your calendar":"Timetable changed: double-click to flag again"}">!</span>` : ""; })()}</div>`;
       }).join("");
       html += `<div class="ttlane">${blocks}</div>`;
     });
@@ -2753,7 +2829,7 @@ function ttRenameBlock(el){
 const MT_ADMINS = ["r.anwar@ais.sch.sa"];
 const MT_LENGTHS = [5,10,15,20,25,30,40,45,60];
 const MT_MIN_SLOTS = 8;
-const MT_PRAYER = [12*60, 12*60+40];   // 12:00-12:40 is prayer time: no one-to-one slots
+const MT_PRAYER = [11*60+30, 12*60];   // Salah (winter timings 11:30-12:00): no one-to-one slots
 let meetings = [];
 let mtAdminOK = false, mtDraft = null, mtTab = "main", mtTimer = null, mtMsg = "";
 function mtEmail(s){ return String(s||"").trim().toLowerCase(); }
@@ -3075,6 +3151,7 @@ function ttLiveTick(force){
 }
 setInterval(()=>ttLiveTick(false), 1000);
 function renderTimetableGrids(){
+  if(ttLive && !ttSyncBusy) setTimeout(ttSyncFlags, 500);
   const bar = document.getElementById("ttFocusBar");
   if(bar) bar.innerHTML = `<span style="font-size:12px;color:var(--ink-soft);">Focus on:</span>` + TEACHERS.map(t=>{
     const on = ttFocus.has(t), color = TEACHER_COLORS[t];
@@ -3088,7 +3165,7 @@ function renderTimetableGrids(){
     const go = ()=>{ const t=el.dataset.ttf; ttFocus.has(t) ? ttFocus.delete(t) : ttFocus.add(t); renderTimetableGrids(); };
     el.onclick = go; el.onkeydown = e=>{ if(e.key==="Enter"||e.key===" "){ e.preventDefault(); go(); } };
   });
-  ["gridBoys","gridGirls"].forEach(id=>{ const g = document.getElementById(id); if(g) g.ondblclick = e=>{ const b = e.target.closest(".ttblock"); if(b && b.dataset.tid) ttRenameBlock(b); }; });
+  ["gridBoys","gridGirls"].forEach(id=>{ const g = document.getElementById(id); if(g) g.ondblclick = e=>{ const b = e.target.closest(".ttblock"); if(!b || !b.dataset.tid) return; if(e.shiftKey) ttRenameBlock(b); else ttToggleFlag(b.dataset.tid); }; });
   const clr = document.getElementById("ttFocusClear"); if(clr) clr.onclick = ()=>{ ttFocus.clear(); renderTimetableGrids(); };
   ttLiveTick(true);
 }
